@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>litehtml + LVGL (NanoVG)</title>
+<style>
+  body{
+    font-family:Arial;
+    margin:24px;
+    background:linear-gradient(135deg,#1e3c72,#2a5298);
+    color:#fff;
+    position:relative;     /* anchor for #closebtn's position:absolute */
+  }
+  h1{font-size:32px;color:#ffd700;margin:0 0 12px 0;}
+  p {margin:0 0 8px 0;}
+  .card{
+    background:#ffffff22;
+    border-radius:16px;
+    padding:16px;
+    margin:12px 0;
+    border:2px solid #ffffff55;
+  }
+  button{
+    background:#ffd700;
+    color:#222;
+    border:none;
+    border-radius:8px;
+    padding:8px 16px;
+    font-size:16px;
+    cursor:pointer;
+  }
+  ul{line-height:1.6;margin:8px 0;}
+  .hint{
+    margin-top:14px;
+    font-size:13px;
+    opacity:0.75;
+  }
+  #count{
+    color:#ffd700;
+    font-weight:bold;
+  }
+  #closebtn{
+    background:#aa3333;
+    color:#fff;
+    border:none;
+    border-radius:50%;
+    width:32px;
+    height:32px;
+    font-size:18px;
+    line-height:32px;       /* match box height so text is vertically centered */
+    text-align:center;
+    padding:0;
+    margin:0;
+    cursor:pointer;
+    display:inline-block;   /* honor width/height on a <button> */
+    /* litehtml ignores position:absolute sizing, so place it manually in flow. */
+    float:right;
+    margin-top: 4px;
+  }
+</style>
+</head>
+<body>
+  <button id="closebtn" title="Close window">X</button>
+  <h1>Hello from litehtml + LVGL (NanoVG)</h1>
+  <div class="card">
+    <p>This UI is rendered by <b>litehtml</b> and drawn through <b>LVGL</b>'s
+       <b>NanoVG</b> GPU backend on the AllWinner H3 <i>Mali-400</i> GPU.</p>
+    <ul>
+      <li>Vector shapes: anti-aliased</li>
+      <li>Gradients: GPU</li>
+      <li>JavaScript: MQuickJS</li>
+    </ul>
+    <button id="mybtn">Click me</button>
+    <p class="hint">Pressed <span id="count">__COUNT__</span> time(s). Press ESC or close the window to quit.</p>
+  </div>
+</body>
+</html>
