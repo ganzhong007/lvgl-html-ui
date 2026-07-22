@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  native-build:
+    name: Native build (Ubuntu, x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc g++ cmake pkg-config \
+            libwayland-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libgbm-dev libdrm-dev libxkbcommon-dev \
+            wayland-scanner++
+
+      - name: Clone deps (shallow)
+        run: |
+          git clone --depth 1 https://github.com/lvgl/lvgl.git      $GITHUB_WORKSPACE/work/lvgl
+          git clone --depth 1 https://github.com/litehtml/litehtml.git $GITHUB_WORKSPACE/work/litehtml
+          git clone --depth 1 https://github.com/bellard/mquickjs.git  $GITHUB_WORKSPACE/work/mquickjs
+
+      - name: Build litehtml (host)
+        run: |
+          cd $GITHUB_WORKSPACE/work/litehtml
+          cmake -B build-native -S . -DLITEHTML_BUILD_TESTING=OFF
+          cmake --build build-native -j"$(nproc)"
+
+      - name: Build mquickjs (host)
+        run: |
+          cd $GITHUB_WORKSPACE/work/mquickjs
+          make CONFIG_SMALL=y mqjs_stdlib.h mquickjs_atom.h
+          make CONFIG_SMALL=y mquickjs.o dtoa.o libm.o cutils.o mqjs_embed.o
+          ar rcs libmquickjs.a mquickjs.o mqjs_embed.o dtoa.o libm.o cutils.o
+
+      - name: Pre-stage Wayland 1.x protocol files
+        run: |
+          mkdir -p build-cross-armhf/lvgl/wayland-protocols
+
+      - name: Configure & build html-ui
+        run: |
+          cd $GITHUB_WORKSPACE
+          cmake -B build-native -S html-ui \
+            -DLITEHTML_LIB=$GITHUB_WORKSPACE/work/litehtml/build-native/liblitehtml.a \
+            -DGUMBO_LIB=$GITHUB_WORKSPACE/work/litehtml/build-native/src/gumbo/libgumbo.a \
+            -DMQJS_LIB=$GITHUB_WORKSPACE/work/mquickjs/libmquickjs.a \
+            -DCONFIG_LV_USE_WAYLAND=ON \
+            -DCONFIG_LV_WAYLAND_USE_EGL=ON \
+            -DCONFIG_LV_USE_PRIVATE_API=ON
+          cmake --build build-native -j"$(nproc)"
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: html_ui-native
+          path: build-native/html_ui
+          if-no-files-found: error
