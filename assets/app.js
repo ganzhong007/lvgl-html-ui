@@ -1,27 +1,31 @@
-/* app.js — runs inside MQuickJS, called by main.cpp after fread.
+/* app.js — runs in MQuickJS, called from C++ for each DOM event.
  *
- *  print() is provided by MQuickJS's stdlib.
- *  setTimeout() is provided by mqjs_embed.c (fire-and-forget timer).
+ * The C++ side calls back into here by name via js_call0("on_xxx").
+ *  on_button_click(id)   — fired on every <button> click, id=element id
+ *  on_tick()             — fired every 500 ms by the C++ main loop,
+ *                          can re-render DOM via the C++ tick callback
  *
- *  on_button_click() is invoked from C++ when the HTML <button id="mybtn">
- *  is clicked (wired via LVGLDocumentContainer::on_element_click).
+ * Note: MQuickJS has no DOM API. To mutate screen text from JS, the C++
+ * side must read /proc+/sys and rebuild the HTML template (the placeholders
+ * __COUNT__, __TIMER__, __PROGRESS__, __FPS__, __CPU__, __GPU__, __LASTBTN__).
  */
 
-var click_count = 0;
+var clicks = {};          // per-button click counter
+var last_btn = "—";
+var toggled = false;
 
-function on_button_click() {
-    click_count = click_count + 1;
-    print('button clicked! count=' + click_count);
-
-    /* Mutate DOM so the user sees the effect:
-       find the <span id="count"> and update its text. */
-    var span = document.getElementById ? document.getElementById('count') : null;
-    if(span) {
-        span.textContent = String(click_count);
-    }
+function on_button_click(id) {
+    clicks[id] = (clicks[id] || 0) + 1;
+    print("button clicked: id=" + id + " count=" + clicks[id]);
+    last_btn = id + " (" + clicks[id] + ")";
 }
 
-/* One-shot demo timer so we know the JS engine actually ticked. */
+function on_toggle() {
+    toggled = !toggled;
+    print("toggle: state=" + (toggled ? "ON" : "OFF"));
+}
+
+/* One-shot boot message so we know the script loaded. */
 setTimeout(function() {
-    print('app.js loaded; on_button_click is ready.');
+    print("app.js loaded: 5 test cases ready.");
 }, 50);

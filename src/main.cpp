@@ -12,12 +12,13 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
+#include <cmath>
 #include <thread>
 #include <chrono>
+#include <ctime>
+#include <string>
 
-/* The generated stdlib table (js_stdlib) lives in libmquickjs.a.
-   MQuickJS is a ROM-style engine: JSValue/string lifetimes are GC-managed,
-   so there is no JS_FreeValue / JS_FreeCString. */
 extern const JSSTDLibraryDef js_stdlib;
 
 /* ------------------------------------------------------------------ */
@@ -27,10 +28,7 @@ extern const JSSTDLibraryDef js_stdlib;
 static char * slurp_file(const char * path)
 {
     FILE * f = fopen(path, "rb");
-    if(!f) {
-        fprintf(stderr, "slurp_file: cannot open %s\n", path);
-        return nullptr;
-    }
+    if(!f) return nullptr;
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -42,15 +40,13 @@ static char * slurp_file(const char * path)
     return buf;
 }
 
-/* Replace all occurrences of `from` with `to` in a heap-allocated string.
-   Returns a newly-allocated buffer the caller must free. */
+/* Replace all occurrences of `from` with `to`. Caller frees result. */
 static char * str_replace(const char * src, const char * from, const char * to)
 {
     size_t from_len = strlen(from);
     size_t to_len   = strlen(to);
     size_t src_len  = strlen(src);
 
-    /* Count occurrences. */
     size_t count = 0;
     const char * p = src;
     while((p = strstr(p, from)) != nullptr) { count++; p += from_len; }
@@ -73,26 +69,38 @@ static char * str_replace(const char * src, const char * from, const char * to)
     return dst;
 }
 
+/* Run several replacements in sequence on a heap string. */
+static char * str_replace_multi(const char * src, ...)
+{
+    char * cur = strdup(src);
+    va_list ap;
+    va_start(ap, src);
+    for(;;) {
+        const char * from = va_arg(ap, const char *);
+        if(!from) break;
+        const char * to   = va_arg(ap, const char *);
+        char * next = str_replace(cur, from, to ? to : "");
+        free(cur);
+        cur = next;
+    }
+    va_end(ap);
+    return cur;
+}
+
 /* ------------------------------------------------------------------ */
 /* MQuickJS integration                                               */
 /* ------------------------------------------------------------------ */
 
-static uint8_t js_heap[256 * 1024];   /* 256 KB JS heap */
+static uint8_t js_heap[256 * 1024];
 static JSContext * g_js_ctx = nullptr;
 
 static void js_init(void)
 {
     g_js_ctx = JS_NewContext(js_heap, sizeof(js_heap), &js_stdlib);
-    if(!g_js_ctx) {
-        LV_LOG_ERROR("MQuickJS: failed to create context");
-        return;
-    }
+    if(!g_js_ctx) return;
 
     char * src = slurp_file("app.js");
-    if(!src) {
-        LV_LOG_ERROR("MQuickJS: could not load app.js");
-        return;
-    }
+    if(!src) return;
     JSValue ret = JS_Eval(g_js_ctx, src, strlen(src), "<app.js>", JS_EVAL_REPL);
     free(src);
     if(JS_HasException(g_js_ctx)) {
@@ -102,16 +110,21 @@ static void js_init(void)
     }
 }
 
-/* Call a no-arg JS function by global name. Returns true on success. */
-static bool js_call0(const char * fn_name)
+/* Call a global JS function. With `argc` string args (NULL-terminated). */
+static bool js_call(const char * fn_name, int argc, const char ** argv)
 {
     if(!g_js_ctx) return false;
+    /* Build "fn_name('a','b',...);" as a one-line script. */
+    char expr[512];
+    int n = snprintf(expr, sizeof(expr), "%s(", fn_name);
+    for(int i = 0; i < argc && n < (int)sizeof(expr) - 4; i++) {
+        n += snprintf(expr + n, sizeof(expr) - n, "%s'%s'",
+                      i ? "," : "", argv[i] ? argv[i] : "");
+    }
+    n += snprintf(expr + n, sizeof(expr) - n, ");");
+    (void)n;
 
-    /* Build "fn_name();" as a one-line script. */
-    char expr[128];
-    snprintf(expr, sizeof(expr), "%s();", fn_name);
-
-    JSValue ret = JS_Eval(g_js_ctx, expr, strlen(expr), "<js_call0>", JS_EVAL_REPL);
+    JSValue ret = JS_Eval(g_js_ctx, expr, strlen(expr), "<js_call>", JS_EVAL_REPL);
     (void)ret;
     if(JS_HasException(g_js_ctx)) {
         JSValue exc = JS_GetException(g_js_ctx);
@@ -129,17 +142,125 @@ static void js_pump(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* Quit flag + HTML template + click counter                           */
+/* Quit flag + HTML template + tick state                             */
 /* ------------------------------------------------------------------ */
 
 static volatile bool g_should_exit  = false;
-static volatile bool g_html_dirty   = false;   /* pending rebuild from main loop */
-static char *        g_html_tpl     = nullptr;  /* sample.html with __COUNT__ */
-static int           g_click_count  = 0;
-static lv_obj_t *    g_html_widget  = nullptr;  /* for deferred rebuild */
+static volatile bool g_html_dirty   = false;
+static char *        g_html_tpl     = nullptr;
+static lv_obj_t *    g_html_widget  = nullptr;
+
+/* Live state pushed into the DOM every ~1 s. */
+static struct {
+    int   progress;       /* 0..100, sine-wave */
+    int   fps;            /* frames / sec */
+    int   timer_sec;      /* uptime seconds */
+    int   click_count;    /* total mybtn clicks */
+    int   cpu_x10;        /* CPU% * 10, integer (avoids floating rebuilds) */
+    int   gpu_x10;        /* GPU% * 10 (devfreq / debugfs, often N/A on lima) */
+    bool  gpu_ok;         /* false if no devfreq / debugfs path available */
+    int   frame_us;       /* avg µs per compositor ack (GPU+vblank+queue) */
+    const char * last_btn;  /* last pressed button id */
+    /* For CPU delta calc. */
+    uint64_t prev_idle, prev_total;
+    /* For FPS / frame-time calc. */
+    uint32_t last_tick_ms;
+    uint32_t frame_count;
+    uint64_t frame_ns_sum;    /* µs sum since last tick */
+    uint64_t last_vsync_us;   /* last frame_done timestamp for Δ calc */
+    /* GPU sysfs path — discovered on first success, cached. */
+    char gpu_path[128];
+    bool gpu_path_known;
+} g_st;
 
 /* ------------------------------------------------------------------ */
-/* Click handler: button → JS                                          */
+/* Board stats: CPU / GPU                                               */
+/* ------------------------------------------------------------------ */
+
+static int read_cpu_pct(float * out_pct)
+{
+    FILE * f = fopen("/proc/stat", "r");
+    if(!f) return -1;
+    char line[512];
+    uint64_t user=0, nice=0, sys=0, idle=0, iowait=0, irq=0, softirq=0, steal=0;
+    if(!fgets(line, sizeof(line), f)) { fclose(f); return -1; }
+    fclose(f);
+    int n = sscanf(line, "cpu  %llu %llu %llu %llu %llu %llu %llu %llu",
+                   (unsigned long long *)&user,
+                   (unsigned long long *)&nice,
+                   (unsigned long long *)&sys,
+                   (unsigned long long *)&idle,
+                   (unsigned long long *)&iowait,
+                   (unsigned long long *)&irq,
+                   (unsigned long long *)&softirq,
+                   (unsigned long long *)&steal);
+    if(n < 4) return -1;
+
+    uint64_t total = user + nice + sys + idle + iowait + irq + softirq + steal;
+    uint64_t idle_total = idle + iowait;
+
+    if(g_st.prev_total != 0 && total > g_st.prev_total) {
+        uint64_t d_total = total - g_st.prev_total;
+        uint64_t d_idle  = idle_total - g_st.prev_idle;
+        if(d_total > 0) {
+            *out_pct = 100.0f * (float)(d_total - d_idle) / (float)d_total;
+        }
+    }
+    g_st.prev_total = total;
+    g_st.prev_idle  = idle_total;
+    return 0;
+}
+
+static int read_gpu_pct(float * out_pct)
+{
+    const char * paths[] = {
+        "/sys/class/devfreq/sunxi-gpu/load",
+        "/sys/class/devfreq/1c40000.gpu/load",
+        "/sys/class/devfreq/mali0/load",
+        "/sys/kernel/debug/mali/utilization",
+        nullptr
+    };
+
+    /* If we already discovered a working path, use it. */
+    if(g_st.gpu_path_known) {
+        FILE * f = fopen(g_st.gpu_path, "r");
+        if(f) {
+            char buf[64];
+            if(fgets(buf, sizeof(buf), f)) {
+                float v = 0;
+                if(sscanf(buf, "%f", &v) == 1) {
+                    *out_pct = v;
+                    fclose(f);
+                    return 0;
+                }
+            }
+            fclose(f);
+        }
+        /* Path disappeared — fall through and re-probe. */
+        g_st.gpu_path_known = false;
+    }
+
+    for(int i = 0; paths[i]; i++) {
+        FILE * f = fopen(paths[i], "r");
+        if(!f) continue;
+        char buf[64];
+        if(fgets(buf, sizeof(buf), f)) {
+            float v = 0;
+            if(sscanf(buf, "%f", &v) == 1) {
+                *out_pct = v;
+                snprintf(g_st.gpu_path, sizeof(g_st.gpu_path), "%s", paths[i]);
+                g_st.gpu_path_known = true;
+                fclose(f);
+                return 0;
+            }
+        }
+        fclose(f);
+    }
+    return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* DOM event → JS                                                      */
 /* ------------------------------------------------------------------ */
 
 static bool on_html_click(lv_obj_t * html, const litehtml::element::ptr & el)
@@ -150,57 +271,90 @@ static bool on_html_click(lv_obj_t * html, const litehtml::element::ptr & el)
     LV_LOG_USER("click: tag=%s id=%s", tag ? tag : "?", id ? id : "");
 
     if(tag && strcmp(tag, "button") == 0) {
-        const char * id = el->get_attr("id");
-        /* The little red ✕ in the corner. */
         if(id && strcmp(id, "closebtn") == 0) {
-            LV_LOG_USER("close button → quitting");
             g_should_exit = true;
             return true;
         }
-        /* Main demo button ("Click me"). */
-        js_call0("on_button_click");
-        g_click_count++;
+        if(id && strcmp(id, "mybtn") == 0) {
+            g_st.click_count++;
+        }
+        if(id) {
+            const char * argv[1] = { id };
+            js_call("on_button_click", 1, argv);
+            g_st.last_btn = id;     /* remembered until next tick */
+        }
         g_html_dirty = true;
-        return true;             /* consume; don't propagate */
+        return true;
     }
     return false;
 }
 
-/* Called from the main loop (after lv_timer_handler) to apply any pending
-   HTML rebuild. Safe to call lv_html_set_text here because no litehtml
-   call stack is active. */
 static void flush_pending_rebuild(void)
 {
     if(!g_html_dirty || !g_html_widget || !g_html_tpl) return;
 
-    LV_LOG_USER("flush_pending_rebuild: count=%d", g_click_count);
-    char nstr[16];
-    snprintf(nstr, sizeof(nstr), "%d", g_click_count);
-    char * new_html = str_replace(g_html_tpl, "__COUNT__", nstr);
+    char prog_s[16], fps_s[16], tim_s[16], cnt_s[16], cpu_s[16], gpu_s[16], frame_s[16];
+    snprintf(prog_s, sizeof(prog_s), "%d",  g_st.progress);
+    snprintf(fps_s,  sizeof(fps_s),  "%d",  g_st.fps);
+    snprintf(tim_s,  sizeof(tim_s),  "%d",  g_st.timer_sec);
+    snprintf(cnt_s,  sizeof(cnt_s),  "%d",  g_st.click_count);
+    /* CPU/GPU stored as %*10 so 1-decimal display changes only when 0.1% changes. */
+    snprintf(cpu_s,  sizeof(cpu_s),  "%.1f", g_st.cpu_x10 / 10.0f);
+    if(g_st.gpu_ok)
+        snprintf(gpu_s,  sizeof(gpu_s),  "%.1f", g_st.gpu_x10 / 10.0f);
+    else
+        snprintf(gpu_s,  sizeof(gpu_s),  "%s", "N/A");
+    snprintf(frame_s, sizeof(frame_s), "%d",   g_st.frame_us);
+
+    char * new_html = str_replace_multi(g_html_tpl,
+        "__PROGRESS__", prog_s,
+        "__FPS__",      fps_s,
+        "__TIMER__",    tim_s,
+        "__COUNT__",    cnt_s,
+        "__CPU__",      cpu_s,
+        "__GPU__",      gpu_s,
+        "__FRAME__",    frame_s,
+        "__LASTBTN__",  g_st.last_btn ? g_st.last_btn : "—",
+        nullptr);
     if(new_html) {
         lv_html_set_text(g_html_widget, new_html);
         free(new_html);
-        LV_LOG_USER("flush_pending_rebuild: done");
     }
     g_html_dirty = false;
+}
+
+/* LVGL event: vsync / frame done. Triggered from frame_done callback in
+   lv_wayland_backend_{shm,egl,g2d}.c — fires once per compositor ack. We
+   sum the µs between successive done callbacks to derive per-frame time
+   (which includes GPU work + vblank wait + queue submission). */
+static uint32_t now_ms(void);   /* fwd-decl: defined below */
+static void vsync_cb(lv_event_t * e)
+{
+    LV_UNUSED(e);
+    uint64_t now_us = (uint64_t)now_ms() * 1000ULL;
+    if(g_st.last_vsync_us != 0) {
+        uint64_t dt = now_us - g_st.last_vsync_us;
+        /* Accept anything up to 2 s gap (= rebuild pauses). Reject
+           bigger gaps (clock glitch / app paused). */
+        if(dt < 2000000ULL) {
+            g_st.frame_ns_sum += dt * 1000ULL;
+            g_st.frame_count++;
+        }
+    }
+    g_st.last_vsync_us = now_us;
 }
 
 /* ------------------------------------------------------------------ */
 /* LVGL event handlers                                                 */
 /* ------------------------------------------------------------------ */
 
-/* Map screen pointer events to widget-local coords and forward to litehtml.
-   The HTML widget is full-screen, so screen coords == widget coords here. */
 static void html_pressed_cb(lv_event_t * e)
 {
-lv_obj_t * obj = (lv_obj_t *)lv_event_get_target(e);
+    lv_obj_t * obj = (lv_obj_t *)lv_event_get_target(e);
     lv_indev_t * indev = lv_indev_active();
-    if(!indev) { LV_LOG_USER("pressed: no active indev"); return; }
+    if(!indev) return;
     lv_point_t p;
     lv_indev_get_point(indev, &p);
-    LV_LOG_USER("pressed at (%d,%d) obj=(%d,%d %dx%d)",
-                p.x, p.y, lv_obj_get_x(obj), lv_obj_get_y(obj),
-                lv_obj_get_width(obj), lv_obj_get_height(obj));
     lv_coord_t wx = p.x - lv_obj_get_x(obj);
     lv_coord_t wy = p.y - lv_obj_get_y(obj);
     lv_html_mouse_down(obj, wx, wy);
@@ -212,32 +366,91 @@ static void html_released_cb(lv_event_t * e)
     if(!indev) return;
     lv_point_t p;
     lv_indev_get_point(indev, &p);
-    LV_LOG_USER("released at (%d,%d)", p.x, p.y);
     lv_coord_t wx = p.x - lv_obj_get_x(obj);
     lv_coord_t wy = p.y - lv_obj_get_y(obj);
     lv_html_mouse_up(obj, wx, wy);
 }
 
-/* Keyboard ESC → quit. LVGL delivers LV_EVENT_KEY to the focused obj, so
-   we attach to both the html widget AND the screen, and also add the widget
-   to the default group so it can receive focus from clicks. */
 static void key_cb(lv_event_t * e)
 {
-    uint32_t key = lv_event_get_key(e);
-    LV_LOG_USER("key event code=%d key=0x%lx",
-                (int)lv_event_get_code(e), (unsigned long)key);
-    if(lv_event_get_code(e) == LV_EVENT_KEY && key == LV_KEY_ESC) {
+    if(lv_event_get_code(e) == LV_EVENT_KEY &&
+       lv_event_get_key(e) == LV_KEY_ESC) {
         LV_LOG_USER("ESC pressed → quitting");
         g_should_exit = true;
     }
 }
-
-/* Wayland close-button on the toplevel → LV_EVENT_DELETE on the display. */
 static void display_delete_cb(lv_event_t * e)
 {
     LV_UNUSED(e);
-    LV_LOG_USER("window close requested → quitting");
+    LV_LOG_USER("window close → quitting");
     g_should_exit = true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Ticker                                                              */
+/* ------------------------------------------------------------------ */
+
+static uint32_t now_ms(void)
+{
+    return (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static void tick_stats(void)
+{
+    uint32_t t = now_ms();
+    g_st.frame_count++;
+
+    /* Update every ~1 s — keeps CPU low while staying responsive. */
+    if(g_st.last_tick_ms == 0) {
+        g_st.last_tick_ms = t;
+        return;
+    }
+    if(t - g_st.last_tick_ms < 1000) return;
+
+    uint32_t dt = t - g_st.last_tick_ms;
+    g_st.timer_sec = (int)(t / 1000);
+    /* FPS: total frames / uptime seconds. */
+    g_st.fps = (int)((uint64_t)g_st.frame_count * 1000 / dt);
+
+    /* Avg compositor-frame time across the same window. Captured by vsync_cb
+       from frame_done callback (= commit-to-ack latency). */
+    g_st.frame_us = g_st.frame_count > 0
+                    ? (int)(g_st.frame_ns_sum / g_st.frame_count / 1000)
+                    : 0;
+
+    /* Log once per second. sys=system-wide CPU%, gpu=per-GPU or NA,
+       frame_us=avg compositor frame latency (proxy for GPU+vblank). */
+    if(g_st.gpu_ok) {
+        printf("[tick] uptime=%ds  fps=%d  sys_cpu=%.1f%%  gpu=%.1f%%  frame=%dus\n",
+               g_st.timer_sec, g_st.fps, g_st.cpu_x10 / 10.0f,
+               g_st.gpu_x10 / 10.0f, g_st.frame_us);
+    } else {
+        printf("[tick] uptime=%ds  fps=%d  sys_cpu=%.1f%%  gpu=NA(mali/lima)  frame=%dus\n",
+               g_st.timer_sec, g_st.fps, g_st.cpu_x10 / 10.0f, g_st.frame_us);
+    }
+    fflush(stdout);
+
+    /* Progress bar: sine wave 0..100, period 4 s. */
+    float phase = (t % 4000) / 4000.0f * 6.2831853f;
+    int new_progress = (int)((1.0f - cosf(phase)) * 50.0f + 0.5f);
+
+    /* CPU / GPU samples. */
+    float cpu = 0, gpu = 0;
+    read_cpu_pct(&cpu);
+    bool gpu_ok = (read_gpu_pct(&gpu) == 0);
+    int cpu_x10 = (int)(cpu * 10.0f + 0.5f);
+    int gpu_x10 = gpu_ok ? (int)(gpu * 10.0f + 0.5f) : -1;
+
+    g_st.frame_count = 0;
+    g_st.frame_ns_sum = 0;
+    g_st.last_tick_ms = t;
+    g_st.progress = new_progress;
+    g_st.cpu_x10 = cpu_x10;
+    g_st.gpu_x10 = gpu_x10;
+    g_st.gpu_ok = gpu_ok;
+
+    g_html_dirty = true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -246,71 +459,67 @@ static void display_delete_cb(lv_event_t * e)
 
 int main(void)
 {
-    /* LVGL + Wayland + NanoVG */
+    /* Make stdout line-buffered (or unbuffered) so fps logs are visible
+       immediately even when stdout is redirected to a file. */
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+
     lv_init();
-    lv_display_t * disp = lv_wayland_window_create(800, 480, (char *)"litehtml + LVGL (NanoVG)", NULL);
-    if(!disp) {
-        fprintf(stderr, "Failed to create Wayland/EGL display\n");
-        return 1;
-    }
+    lv_display_t * disp = lv_wayland_window_create(800, 480,
+                                (char *)"litehtml + LVGL (NanoVG)", NULL);
+    if(!disp) return 1;
     lv_display_add_event_cb(disp, display_delete_cb, LV_EVENT_DELETE, NULL);
 
-    /* MQuickJS (loads app.js) */
     js_init();
 
-    /* HTML view */
     lv_obj_t * html = lv_html_create(lv_screen_active());
     g_html_widget = html;
     lv_obj_set_size(html, 800, 480);
 
     g_html_tpl = slurp_file("sample.html");
-    if(!g_html_tpl) {
-        fprintf(stderr, "Failed to load sample.html\n");
-        return 1;
-    }
-    /* First render: substitute __COUNT__ → "0" (one-time, leave the template
-       with placeholder for later per-click regeneration). */
-    char * first_html = str_replace(g_html_tpl, "__COUNT__", "0");
+    if(!g_html_tpl) { fprintf(stderr, "no sample.html\n"); return 1; }
+    char * first_html = str_replace_multi(g_html_tpl,
+        "__PROGRESS__", "0",
+        "__FPS__",      "0",
+        "__TIMER__",    "0",
+        "__COUNT__",    "0",
+        "__CPU__",      "0.0",
+        "__GPU__",      "0.0",
+        "__LASTBTN__",  "—",
+        nullptr);
     lv_html_set_text(html, first_html);
     free(first_html);
 
-    /* Wire DOM-event → JS */
     LVGLDocumentContainer::click_callback_t cb =
         [html](const litehtml::element::ptr & el) { return on_html_click(html, el); };
     lv_html_set_on_click(html, cb);
 
-    /* Pointer / keyboard event routing.
-       The HTML widget must be CLICKABLE + CLICK_FOCUSABLE so it receives
-       pointer events and grabs focus on click (so ESC also reaches it). */
     lv_obj_add_flag(html, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(html, LV_OBJ_FLAG_CLICK_FOCUSABLE);
     lv_obj_add_event_cb(html, html_pressed_cb,  LV_EVENT_PRESSED,  NULL);
     lv_obj_add_event_cb(html, html_released_cb, LV_EVENT_RELEASED, NULL);
     lv_obj_add_event_cb(html, key_cb,           LV_EVENT_KEY,      NULL);
-    /* ESC backup: also catch at screen level in case focus is elsewhere. */
     lv_obj_add_event_cb(lv_screen_active(), key_cb, LV_EVENT_KEY, NULL);
 
-    /* Add the widget to the default input group so it can receive focus
-       (and thus keyboard events). LVGL v9 keyboard nav requires this. */
     lv_group_t * g = lv_group_get_default();
     if(!g) g = lv_group_create();
     lv_group_set_default(g);
     lv_group_add_obj(g, html);
-
-    /* Bind the wayland keyboard indev to the group. Without this, the
-       keyboard never dispatches LV_EVENT_KEY to anyone. */
     lv_indev_t * kb = lv_wayland_get_keyboard(disp);
-    if(kb) {
-        LV_LOG_USER("wayland keyboard indev found, binding to group");
-        lv_indev_set_group(kb, g);
-    } else {
-        LV_LOG_USER("wayland keyboard indev NOT found");
+    if(kb) lv_indev_set_group(kb, g);
+
+    /* Subscribe to LV_EVENT_VSYNC fired from the Wayland backend's frame_done
+       callback (added in lv_wayland_backend_{shm,egl,g2d}.c). Used to
+       measure per-frame compositor time = proxy for GPU+vblank duration. */
+    if(lv_display_register_vsync_event(disp, vsync_cb, NULL)) {
+        LV_LOG_USER("vsync event subscribed");
     }
 
+    g_st.last_tick_ms = now_ms();
     printf("Rendering loop starting... (ESC or close-button to quit)\n");
     while(!g_should_exit) {
         uint32_t t = lv_timer_handler();
-        flush_pending_rebuild();   /* apply deferred HTML changes */
+        tick_stats();
+        flush_pending_rebuild();
         js_pump();
         std::this_thread::sleep_for(std::chrono::milliseconds(t > 10 ? 10 : t));
     }

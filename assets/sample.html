@@ -6,36 +6,52 @@
 <style>
   body{
     font-family:Arial;
-    margin:24px;
+    margin:14px;
     background:linear-gradient(135deg,#1e3c72,#2a5298);
     color:#fff;
-    position:relative;     /* anchor for #closebtn's position:absolute */
+    position:relative;
   }
-  h1{font-size:32px;color:#ffd700;margin:0 0 12px 0;}
-  p {margin:0 0 8px 0;}
+  h1{font-size:24px;color:#ffd700;margin:0 0 8px 0;}
+  h2{font-size:14px;color:#ffd700;margin:0 0 6px 0;}
+  p{margin:0 0 4px 0;font-size:11px;line-height:1.4;}
+  ul{line-height:1.4;margin:4px 0;font-size:11px;padding-left:16px;}
+
   .card{
     background:#ffffff22;
-    border-radius:16px;
-    padding:16px;
-    margin:12px 0;
+    border-radius:10px;
+    padding:10px;
+    margin:6px 0;
     border:2px solid #ffffff55;
   }
+  .card.alt{border-color:#88ff8855;background:#88ff8811;}
+  .card.warn{border-color:#ff885555;background:#ff885511;}
+  .card.ok{border-color:#88ddff55;background:#88ddff11;}
+
   button{
     background:#ffd700;
     color:#222;
     border:none;
-    border-radius:8px;
-    padding:8px 16px;
-    font-size:16px;
+    border-radius:6px;
+    padding:4px 10px;
+    font-size:12px;
     cursor:pointer;
+    margin:2px 4px 2px 0;
   }
-  ul{line-height:1.6;margin:8px 0;}
-  .hint{
-    margin-top:14px;
-    font-size:13px;
-    opacity:0.75;
-  }
-  #count{
+  button.b2{background:#88ff88;color:#003300;}
+  button.b3{background:#88ddff;color:#001133;}
+  button.b4{background:#ff8855;color:#330000;}
+
+  .row{display:flex;align-items:center;gap:6px;}
+  .progress{height:14px;background:#00000055;border-radius:6px;overflow:hidden;width:100%;}
+  .bar{height:100%;background:linear-gradient(90deg,#ffd700,#ff8855);width:__PROGRESS__%;transition:width 0.2s;}
+
+  .stat{font-family:monospace;font-size:11px;color:#ffd700;}
+  .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:4px;}
+  .dot.ok{background:#88ff88;}
+  .dot.warn{background:#ffaa55;}
+  .dot.bad{background:#ff5555;}
+
+  #count, #timer, #progress, #fps, #cpu, #gpu{
     color:#ffd700;
     font-weight:bold;
   }
@@ -44,34 +60,63 @@
     color:#fff;
     border:none;
     border-radius:50%;
-    width:32px;
-    height:32px;
-    font-size:18px;
-    line-height:32px;       /* match box height so text is vertically centered */
-    text-align:center;
+    width:24px;
+    height:24px;
+    font-size:14px;
+    line-height:1;
     padding:0;
-    margin:0;
     cursor:pointer;
-    display:inline-block;   /* honor width/height on a <button> */
-    /* litehtml ignores position:absolute sizing, so place it manually in flow. */
     float:right;
-    margin-top: 4px;
+    display:inline-block;
+    margin-top:2px;
   }
 </style>
 </head>
 <body>
   <button id="closebtn" title="Close window">X</button>
-  <h1>Hello from litehtml + LVGL (NanoVG)</h1>
-  <div class="card">
-    <p>This UI is rendered by <b>litehtml</b> and drawn through <b>LVGL</b>'s
-       <b>NanoVG</b> GPU backend on the AllWinner H3 <i>Mali-400</i> GPU.</p>
-    <ul>
-      <li>Vector shapes: anti-aliased</li>
-      <li>Gradients: GPU</li>
-      <li>JavaScript: MQuickJS</li>
-    </ul>
-    <button id="mybtn">Click me</button>
-    <p class="hint">Pressed <span id="count">__COUNT__</span> time(s). Press ESC or close the window to quit.</p>
+  <h1>litehtml + LVGL (NanoVG) — Test Suite</h1>
+
+  <!-- Test case 1: animated progress bar (driven from C++) -->
+  <div class="card ok">
+    <h2>1. Animated progress (C++ ticker, __PROGRESS__%)</h2>
+    <div class="progress"><div class="bar"></div></div>
+    <p><span class="dot ok"></span>FPS <span id="fps">__FPS__</span> · uptime <span id="timer">__TIMER__</span>s</p>
   </div>
+
+  <!-- Test case 2: main click counter -->
+  <div class="card">
+    <h2>2. Button → DOM event → JS callback</h2>
+    <p>Press <span id="count">__COUNT__</span> time(s).</p>
+    <button id="mybtn">Click me</button>
+  </div>
+
+  <!-- Test case 3: multiple buttons (each id triggers different handler) -->
+  <div class="card alt">
+    <h2>3. Multiple distinct buttons</h2>
+    <p>Each ID maps to a separate JS handler.</p>
+    <div class="row">
+      <button id="btn2" class="b2">Green</button>
+      <button id="btn3" class="b3">Blue</button>
+      <button id="btn4" class="b4">Red</button>
+    </div>
+    <p>Last: <span id="lastbtn">—</span></p>
+  </div>
+
+  <!-- Test case 4: live board stats (read on OrangePi) -->
+  <div class="card warn">
+    <h2>4. Live CPU/GPU load (read from /proc + /sys)</h2>
+    <p class="stat">CPU: <span id="cpu">__CPU__</span>% &nbsp; GPU: <span id="gpu">__GPU__</span>% &nbsp; frame: <span id="frame">__FRAME__</span>µs</p>
+    <p><span class="dot warn"></span>sampled every 500 ms by the main loop</p>
+  </div>
+
+  <!-- Test case 5: pseudo-state toggle -->
+  <div class="card ok">
+    <h2>5. CSS state (active/highlighted)</h2>
+    <p>Click to toggle the green active style via JS callback.</p>
+    <button id="togglebtn">Toggle me</button>
+  </div>
+
+  <!-- Press ESC or close the window to quit. -->
+  <p style="margin-top:8px;font-size:10px;opacity:0.7;">ESC / X = quit</p>
 </body>
 </html>
